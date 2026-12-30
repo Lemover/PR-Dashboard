@@ -1,0 +1,6 @@
+{
+  "id": "pr-dashboard",
+  "name": "PR Dashboard",
+  "description": "Discover and track GitHub pull requests in Paseo, with AI discovery rules and a review session for each revision.",
+  "requirements": { "paseo": ">=0.22.3" }
+}

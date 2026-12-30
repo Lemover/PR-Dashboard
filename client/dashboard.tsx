@@ -1,0 +1,393 @@
+import { useRpc } from "@getpaseo/plugin/client";
+import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+
+import {
+  archiveRpc, boardRpc, briefsRpc, deleteRuleRpc, discoverVisibilityRpc, githubSearchPageSize, githubSearchResultLimit, githubUser,
+  openReviewRpc, refreshRpc, reviewerRpc, runRuleRpc, saveRuleRpc, searchRpc, trackRpc,
+} from "../shared/contracts";
+import type { Board, DiscoverReview, PullSummary, RuleSummary, SavedPull, SearchResult } from "../shared/contracts";
+import { Action, Empty } from "./controls";
+import { useDiscoverReviews } from "./discover-reviews";
+import { discoverColumns, PullBoard, trackedColumns } from "./pull-board";
+import type { Lane, ReviewEntry } from "./pull-board";
+import { PullCard } from "./pull-card";
+import { Rules } from "./rules";
+import { dashboardStyles } from "./styles";
+
+type Tab = "queue" | "discover" | "rules";
+type ReviewFilter = "all" | "requested" | "unreviewed" | "reviewed" | "approved" | "changes-requested";
+type StateFilter = "all" | PullSummary["state"];
+const tabs: { id: Tab; label: string }[] = [
+  { id: "queue", label: "Pull requests" }, { id: "discover", label: "Discover" }, { id: "rules", label: "Rules" },
+];
+const states: [StateFilter, string][] = [["all", "Any PR state"], ["open", "Open"], ["draft", "Draft"], ["merged", "Merged"], ["closed", "Closed"]];
+const reviews: [ReviewFilter, string][] = [
+  ["all", "Any review status"], ["requested", "Requested"], ["unreviewed", "Unreviewed"], ["reviewed", "Reviewed"],
+  ["approved", "Approved"], ["changes-requested", "Changes requested"],
+];
+const userRoles = [
+  ["involves", "Involves"], ["author", "Author"],
+  ["review-requested", "Review requested"], ["reviewed-by", "Reviewed by"],
+] as const;
+type UserRole = typeof userRoles[number][0];
+
+function matchesReview(entry: SavedPull, filter: ReviewFilter) {
+  const decision = entry.review?.decision;
+  switch (filter) {
+    case "all": return true;
+    case "requested": return entry.pull.reviewRequested;
+    case "reviewed": return decision !== undefined && decision !== "none";
+    case "unreviewed": return decision === "none";
+    default: return decision === filter;
+  }
+}
+
+export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) {
+  const styles = useMemo(() => dashboardStyles(theme), [theme]);
+  const c = theme.colors;
+  const read = useRpc(boardRpc);
+  const requestBriefs = useRpc(briefsRpc);
+  const search = useRpc(searchRpc);
+  const setDiscoverHidden = useRpc(discoverVisibilityRpc);
+  const track = useRpc(trackRpc);
+  const updateReviewer = useRpc(reviewerRpc);
+  const refresh = useRpc(refreshRpc);
+  const archive = useRpc(archiveRpc);
+  const review = useRpc(openReviewRpc);
+  const runRule = useRpc(runRuleRpc);
+  const saveRule = useRpc(saveRuleRpc);
+  const deleteRule = useRpc(deleteRuleRpc);
+  const [board, setBoard] = useState<Board>();
+  const [tab, setTab] = useState<Tab>("queue");
+  const [url, setUrl] = useState("");
+  const [query, setQuery] = useState("state:open");
+  const [target, setTarget] = useState<string>();
+  const [userRole, setUserRole] = useState<UserRole>("involves");
+  const [reviewerDraft, setReviewerDraft] = useState<string>();
+  const [found, setFound] = useState<{ data: SearchResult; query: string; page: number }>();
+  const [filter, setFilter] = useState("");
+  const [archived, setArchived] = useState(false);
+  const [stateFilter, setStateFilter] = useState<StateFilter>("all");
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
+  const [queuePages, setQueuePages] = useState<Partial<Record<Lane, number>>>({});
+  const [discoverPages, setDiscoverPages] = useState<Partial<Record<Lane, number>>>({});
+  const [showHidden, setShowHidden] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
+  const [busy, setBusy] = useState<string>();
+  const claim = useRef(false);
+  const requestedBriefs = useRef(new Set<string>());
+  const readGeneration = useRef(0);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const report = useCallback((error: unknown) => setError(error instanceof Error ? error.message : String(error)), []);
+  const reviewer = board?.reviewer ?? null;
+  const searchUser = target ?? reviewer ?? "";
+  const discoveredReviews = useDiscoverReviews(board ? found?.data : undefined, reviewer);
+
+  const reload = useCallback(async () => {
+    const own = ++readGeneration.current;
+    const data = await read({});
+    if (own === readGeneration.current) setBoard(data);
+  }, [read]);
+
+  useEffect(() => { void reload().catch(report); }, [reload, report]);
+  const hasPendingWork = Boolean(board?.rules.some((rule) => rule.run?.status === "running") || board?.briefs.some((item) => item.status === "pending"));
+  useEffect(() => {
+    if (!hasPendingWork) return;
+    const timer = setInterval(() => { void reload().catch(report); }, 3500);
+    return () => clearInterval(timer);
+  }, [hasPendingWork, reload, report]);
+
+  async function action<T>(label: string, work: () => Promise<T>): Promise<T | undefined> {
+    if (claim.current) return;
+    claim.current = true;
+    setBusy(label);
+    setError("");
+    setNotice("");
+    try {
+      return await work();
+    } catch (error) {
+      report(error);
+      return undefined;
+    } finally {
+      claim.current = false;
+      setBusy(undefined);
+    }
+  }
+
+  function openAgent(agentId: string) {
+    if (!navigation) throw new Error("Update the Paseo client to open review sessions from the dashboard.");
+    navigation.openAgent({ agentId, serverId: host.id });
+  }
+
+  function visitAgent(agentId: string) {
+    try { openAgent(agentId); } catch (error) { report(error); }
+  }
+
+  async function loadSearch(value: string, page: number) {
+    await action("Searching GitHub…", async () => {
+      const data = await search({ query: value.trim(), page });
+      setFound({ data, query: value.trim(), page });
+      setDiscoverPages({});
+    });
+  }
+
+  function searchByUser() {
+    const user = githubUser.safeParse(searchUser);
+    if (searchUser.trim() && !user.success) {
+      setError("Enter a GitHub username or clear the user filter.");
+      return;
+    }
+    void loadSearch([query.trim(), user.success ? `${userRole}:${user.data}` : ""].filter(Boolean).join(" "), 1);
+  }
+
+  function selectTab(next: Tab) {
+    setTab(next);
+    if (next === "discover" && !found && searchUser.trim() && !claim.current) searchByUser();
+  }
+
+  async function add(value: string, source: "Manual" | "GitHub search") {
+    await action("Tracking pull request…", async () => {
+      const saved = await track({ url: value, source });
+      if (source === "Manual") {
+        setUrl("");
+        setTab("queue");
+        setArchived(saved.archivedAt !== null);
+        setFilter("");
+        setStateFilter("all");
+        setReviewFilter("all");
+        setQueuePages({});
+      }
+      await reload();
+      setNotice(saved.archivedAt === null ? "Pull request is in your inbox." : "Pull request is in your archive.");
+    });
+  }
+
+  const entries = board?.pulls ?? [];
+  const byId = new Map(entries.map((entry) => [entry.pull.id, entry]));
+  const inboxCount = entries.filter((entry) => entry.archivedAt === null).length;
+  const briefsById = new Map(board?.briefs.map((brief) => [brief.id, brief]));
+  const briefFor = (pull: PullSummary) => {
+    const brief = briefsById.get(pull.id);
+    return brief?.updatedAt === pull.updatedAt ? brief : undefined;
+  };
+  const keyword = filter.trim().toLowerCase();
+  const visible = entries.filter((entry) => {
+    const { pull } = entry;
+    const searchText = `${pull.repository} #${pull.number} ${pull.title} ${pull.author ?? ""} ${pull.labels.join(" ")} ${entry.sources.join(" ")} ${briefFor(pull)?.text ?? ""}`;
+    return (entry.archivedAt !== null) === archived && (stateFilter === "all" || pull.state === stateFilter)
+      && matchesReview(entry, reviewFilter) && searchText.toLowerCase().includes(keyword);
+  }).sort((left, right) => right.pull.updatedAt.localeCompare(left.pull.updatedAt));
+  const columns = trackedColumns(visible, queuePages);
+  const shown = columns.flatMap((column) => column.entries);
+  const filterCount = Number(stateFilter !== "all") + Number(reviewFilter !== "all");
+  const locked = busy !== undefined;
+  const hiddenIds = new Set(board?.hiddenPullIds);
+  const matches = (found?.data.pulls ?? []).map((result) => {
+    const saved = byId.get(result.id);
+    const pull = saved && saved.pull.updatedAt > result.updatedAt ? saved.pull : result;
+    const status = discoveredReviews?.get(pull.id);
+    const cached = saved?.pull.updatedAt === pull.updatedAt ? saved.review : null;
+    return { pull, saved, status, review: status?.review ?? cached };
+  });
+  const visibleMatches = matches.filter((entry) => !hiddenIds.has(entry.pull.id));
+  const hiddenCount = matches.length - visibleMatches.length;
+  const discovered = showHidden ? matches : visibleMatches;
+  const discoverBoard = discoverColumns(discovered, discoverPages);
+  const checkingReviews = reviewer !== null && discovered.some(({ status }) => !status);
+  const matchingCount = found?.data.total ?? 0;
+  const searchPages = Math.max(1, Math.ceil(Math.min(matchingCount, githubSearchResultLimit) / githubSearchPageSize));
+  const displayedPulls = tab === "discover" ? discovered.map((entry) => entry.pull) : tab === "queue" ? shown.map((entry) => entry.pull) : [];
+  const failedBriefs = displayedPulls.filter((pull) => briefFor(pull)?.status === "failed");
+
+  useEffect(() => {
+    if (!board) return;
+    const missing = displayedPulls.filter((pull) => !briefFor(pull) && !requestedBriefs.current.has(`${pull.id}:${pull.updatedAt}`));
+    if (!missing.length) return;
+    for (const pull of missing) requestedBriefs.current.add(`${pull.id}:${pull.updatedAt}`);
+    void requestBriefs({ pulls: missing }).catch(report).finally(() => { void reload().catch(report); });
+  }, [board, displayedPulls, requestBriefs, reload, report]);
+
+  async function refreshVisible() {
+    await action("Refreshing GitHub status…", async () => {
+      const ids = shown.map((entry) => entry.pull.id);
+      let issues = 0;
+      for (let offset = 0; offset < ids.length; offset += 3) {
+        const refreshed = await refresh({ ids: ids.slice(offset, offset + 3) });
+        issues += refreshed.filter((entry) => entry.refreshError !== null).length;
+      }
+      await reload();
+      setNotice(issues ? `${issues} PRs have status details to check.` : `Refreshed ${ids.length} PRs.`);
+    });
+  }
+
+  function card({ pull, review: personalReview }: ReviewEntry, discovery: boolean, status?: DiscoverReview) {
+    const saved = byId.get(pull.id);
+    const hidden = discovery && hiddenIds.has(pull.id);
+    function requestReview(requireLatest = false) {
+      const navigate = !discovery && !requireLatest;
+      const label = requireLatest ? "Checking for a new revision…" : navigate ? "Opening review…" : "Starting review…";
+      void action(label, async () => {
+        if (navigate && !navigation) throw new Error("Update the Paseo client to open review sessions from the dashboard.");
+        const entry = saved ?? await track({ url: pull.url, source: "GitHub search" });
+        try {
+          if (entry.archivedAt !== null) {
+            setNotice("Pull request is in your archive.");
+            return;
+          }
+          const { agentId } = await review({ id: entry.pull.id, requireLatest });
+          if (navigate) openAgent(agentId);
+          else if (requireLatest && entry.session?.ready && entry.session.agentId === agentId) {
+            setNotice("The existing review session covers the latest commit.");
+          } else setNotice("Review session is ready.");
+        } finally {
+          await reload().catch(report);
+        }
+      });
+    }
+    return <PullCard key={pull.id} pull={pull} brief={briefFor(pull)} saved={saved} discovery={discovery} hidden={hidden} busy={locked} styles={styles} theme={theme}
+      review={personalReview} reviewPending={discovery && reviewer !== null && !status}
+      statusError={discovery ? status?.error ?? null : saved?.refreshError ?? null}
+      onError={report}
+      onReview={() => requestReview()}
+      onUpdateReview={() => requestReview(true)}
+      onOpenSession={visitAgent}
+      onTrack={() => { void add(pull.url, "GitHub search"); }}
+      onToggleHidden={() => {
+        void action(hidden ? "Restoring Discover result…" : "Hiding Discover result…", async () => {
+          await setDiscoverHidden({ id: pull.id, hidden: !hidden });
+          await reload();
+          setNotice(hidden ? "Pull request is visible in Discover." : "Pull request is hidden from Discover.");
+        });
+      }}
+      onArchive={() => {
+        if (saved) void action(saved.archivedAt === null ? "Archiving…" : "Restoring…", async () => {
+          await archive({ id: saved.pull.id, archived: saved.archivedAt === null });
+          await reload();
+        });
+      }} />;
+  }
+
+  async function save(input: { id?: string; name: string; prompt: string }): Promise<RuleSummary | undefined> {
+    return action("Saving rule…", async () => {
+      const saved = await saveRule(input);
+      await reload();
+      return saved;
+    });
+  }
+
+  return (
+    <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <View style={[styles.frame, tab !== "rules" && styles.boardFrame]}>
+        <View style={styles.header}>
+          <View style={styles.logo}><Icon name="GitPullRequest" size={19} color={c.accent} /></View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.heading} accessibilityRole="header">PR Dashboard</Text>
+            <Text style={styles.meta}>{reviewer ? `Review status for @${reviewer}` : "Set a GitHub reviewer to show personal review status."}</Text>
+          </View>
+          <Action label={reviewer ? "Change reviewer" : "Set reviewer"} variant="quiet" styles={styles} disabled={locked || !board}
+            onPress={() => setReviewerDraft(reviewer ?? "")} />
+        </View>
+        {reviewerDraft !== undefined && <View style={styles.row}>
+          <TextInput accessibilityLabel="Review status GitHub user" placeholder="GitHub username" placeholderTextColor={c.foregroundMuted}
+            autoCapitalize="none" autoCorrect={false} style={[styles.input, styles.growth]} value={reviewerDraft} maxLength={40} onChangeText={setReviewerDraft} />
+          <Action label="Save reviewer" variant="primary" styles={styles} disabled={locked || !githubUser.safeParse(reviewerDraft).success} onPress={() => {
+            void action("Updating reviewer…", async () => {
+              await updateReviewer({ username: reviewerDraft });
+              await reload();
+              setReviewerDraft(undefined);
+            });
+          }} />
+          <Action label="Cancel" variant="quiet" styles={styles} disabled={locked} onPress={() => setReviewerDraft(undefined)} />
+        </View>}
+        <View style={styles.row}>
+          <TextInput accessibilityLabel="GitHub pull request URL" placeholder="Paste a GitHub pull request URL" placeholderTextColor={c.foregroundMuted}
+            autoCapitalize="none" autoCorrect={false} keyboardType="url" maxLength={500} style={[styles.input, styles.growth]}
+            value={url} onChangeText={setUrl} onSubmitEditing={() => { if (url.trim()) void add(url, "Manual"); }} />
+          <Action label="Track PR" icon="Plus" variant="primary" styles={styles} disabled={!url.trim() || locked} onPress={() => { void add(url, "Manual"); }} />
+        </View>
+        <View style={styles.tabs} accessibilityRole="tablist">
+          {tabs.map(({ id, label }) => <Pressable key={id} accessibilityRole="tab" accessibilityState={{ selected: tab === id }} onPress={() => selectTab(id)} style={[styles.tab, tab === id && styles.activeTab]}>
+            <Text style={[styles.tabText, tab === id && styles.activeTabText]}>{label}</Text>
+          </Pressable>)}
+        </View>
+        {busy && <View style={styles.row}><ActivityIndicator size="small" color={c.accent} /><Text accessibilityLiveRegion="polite" style={styles.meta}>{busy}</Text></View>}
+        {error && <View style={[styles.alert, styles.row]} accessibilityRole="alert">
+          <Text style={[styles.body, { color: c.statusWarning, flexShrink: 1 }]}>{error}</Text>
+          <Action label="Dismiss" styles={styles} variant="quiet" onPress={() => setError("")} />
+          {!board && <Action label="Retry" styles={styles} onPress={() => { void action("Loading dashboard…", reload); }} />}
+        </View>}
+        {notice && <Text accessibilityLiveRegion="polite" style={styles.meta}>{notice}</Text>}
+        {failedBriefs.length > 0 && <View style={styles.row}>
+          <Text style={styles.meta}>{failedBriefs.length} Chinese summaries are unavailable.</Text>
+          <Action label="Retry summaries" styles={styles} disabled={locked} onPress={() => { void action("Requesting Chinese summaries…", async () => {
+            await requestBriefs({ pulls: failedBriefs, retry: true });
+            await reload();
+          }); }} />
+        </View>}
+        {tab === "queue" && board && <>
+          <View style={styles.row}>
+            <Action label={`Inbox (${inboxCount})`} selected={!archived} styles={styles} onPress={() => { setArchived(false); setQueuePages({}); }} />
+            <Action label={`Archive (${entries.length - inboxCount})`} selected={archived} styles={styles} onPress={() => { setArchived(true); setQueuePages({}); }} />
+            <TextInput accessibilityLabel="Filter tracked pull requests" placeholder="Filter tracked PRs" placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none" autoCorrect={false} style={[styles.input, styles.boardInput]} value={filter} onChangeText={(value) => { setFilter(value); setQueuePages({}); }} />
+            <Action label={filterCount ? `Filters (${filterCount})` : "Filters"} icon="SlidersHorizontal" selected={showFilters} styles={styles} onPress={() => setShowFilters((show) => !show)} />
+            <Action label="Refresh shown" icon="RefreshCw" styles={styles} onPress={() => { void refreshVisible(); }} disabled={locked || shown.length === 0} />
+          </View>
+          {showFilters && <View style={styles.stack}>
+            <View style={styles.row}>{states.map(([value, label]) => <Action key={value} label={label} selected={stateFilter === value} styles={styles} onPress={() => { setStateFilter(value); setQueuePages({}); }} />)}</View>
+            <View style={styles.row}>{reviews.map(([value, label]) => <Action key={value} label={label} selected={reviewFilter === value} styles={styles} onPress={() => { setReviewFilter(value); setQueuePages({}); }} />)}</View>
+          </View>}
+          {reviewer && shown.some((entry) => entry.checkedFor?.toLowerCase() !== reviewer.toLowerCase()) &&
+            <Text style={styles.meta}>Refresh shown to load @{reviewer}&apos;s review status.</Text>}
+          {!archived && entries.length === 0 ? <Empty title="No tracked pull requests" styles={styles} detail="Track a link, search GitHub, or run a discovery rule.">
+            <Action label="Discover PRs" icon="Search" styles={styles} onPress={() => selectTab("discover")} />
+          </Empty> : <PullBoard columns={columns} styles={styles} theme={theme} renderCard={(entry) => card(entry, false)}
+            onPage={(lane, page) => setQueuePages((pages) => ({ ...pages, [lane]: page }))} />}
+        </>}
+        {tab === "queue" && !board && !error && <ActivityIndicator size="small" color={c.accent} accessibilityLabel="Loading dashboard" />}
+        {tab === "discover" && <>
+          <View style={styles.row}>
+            <TextInput accessibilityLabel="Search by GitHub user" placeholder="GitHub user (optional)" placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none" autoCorrect={false} maxLength={40} style={[styles.input, styles.growth]} value={searchUser} onChangeText={setTarget} onSubmitEditing={searchByUser} />
+            {userRoles.map(([value, label]) => <Action key={value} label={label} selected={userRole === value} styles={styles} onPress={() => setUserRole(value)} />)}
+          </View>
+          <View style={styles.row}>
+            <TextInput accessibilityLabel="Additional GitHub search filters" placeholder="Optional filters, e.g. repo:owner/repo" placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none" autoCorrect={false} maxLength={180} style={[styles.input, styles.growth]} value={query} onChangeText={setQuery} onSubmitEditing={searchByUser} />
+            <Action label="Search GitHub" icon="Search" variant="primary" styles={styles} disabled={locked} onPress={searchByUser} />
+          </View>
+          {found && <>
+            <View style={styles.row}>
+              <View style={{ flex: 1, minWidth: 128 }}>
+                <Text style={styles.meta}>{matchingCount} GitHub matches · {discovered.length} on this page · Page {found.page} of {searchPages}{checkingReviews ? " · Checking reviews…" : ""}</Text>
+                <Text style={styles.meta} selectable>{`is:pr ${found.query}`.trim()}</Text>
+              </View>
+              {hiddenCount > 0 && <Action label={`Show hidden (${hiddenCount})`} icon="Eye" selected={showHidden} styles={styles} disabled={locked}
+                onPress={() => { setShowHidden((show) => !show); setDiscoverPages({}); }} />}
+              {(found.page > 1 || found.data.hasNext) && <>
+                <Action label="Previous GitHub page" icon="ChevronLeft" iconOnly styles={styles} disabled={found.page <= 1 || locked} onPress={() => { void loadSearch(found.query, found.page - 1); }} />
+                <Action label="Next GitHub page" icon="ChevronRight" iconOnly styles={styles} disabled={!found.data.hasNext || locked} onPress={() => { void loadSearch(found.query, found.page + 1); }} />
+              </>}
+            </View>
+            {matchingCount > githubSearchResultLimit
+              ? <Text style={styles.meta}>GitHub returns up to {githubSearchResultLimit.toLocaleString()} results per search. Use repo: or created: to narrow the query.</Text>
+              : found.data.incomplete && <Text style={styles.meta}>GitHub returned partial results. Try narrowing the query.</Text>}
+            {discovered.length ? <PullBoard columns={discoverBoard} styles={styles} theme={theme}
+              renderCard={(entry) => card(entry, true, entry.status)}
+              onPage={(lane, page) => setDiscoverPages((pages) => ({ ...pages, [lane]: page }))} />
+              : <Empty title={hiddenCount ? "All pull requests on this page are hidden" : "No pull requests found"}
+                detail={hiddenCount ? "Select Show hidden or browse another GitHub page." : "Try a different repository, reviewer or search filter."} styles={styles} />}
+          </>}
+        </>}
+        {tab === "rules" && <Rules rules={board?.rules ?? []} reviewer={reviewer} busy={locked} styles={styles} theme={theme} onSave={save}
+          onRun={(id) => { void action("Starting discovery agent…", async () => { await runRule({ id }); await reload(); }); }}
+          onDelete={(id) => { void action("Deleting rule…", async () => { await deleteRule({ id }); await reload(); }); }}
+          onOpen={visitAgent} />}
+      </View>
+    </ScrollView>
+  );
+}
