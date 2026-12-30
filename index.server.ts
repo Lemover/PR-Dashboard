@@ -6,7 +6,7 @@ import type { AgentToolContext, PluginServerContext } from "@getpaseo/plugin/ser
 import { z } from "zod";
 
 import {
-  archiveRpc, boardRpc, briefsRpc, deleteRuleRpc, discoverReviewsRpc, discoverVisibilityRpc, githubUser, openReviewRpc,
+  archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverReviewsRpc, discoverVisibilityRpc, githubDiscoverPageSize, githubUser, openReviewRpc,
   refreshRpc, reviewerRpc, ruleImportLimit, runRuleRpc, saveRuleRpc, searchInput, searchRpc, trackRpc,
 } from "./shared/contracts";
 import { Briefs, briefMetadataKey, briefToolName } from "./server/briefs";
@@ -52,7 +52,7 @@ export default function contribute(server: PluginServerContext) {
     dashboard.setReviewer(username);
     return {};
   });
-  server.handle(searchRpc, ({ query, page }) => githubApi.search(query, page));
+  server.handle(searchRpc, ({ query, page }) => githubApi.search(query, page, githubDiscoverPageSize));
   server.handle(discoverReviewsRpc, ({ pulls, reviewer }) => dashboard.discoverReviews(pulls, reviewer));
   server.handle(discoverVisibilityRpc, ({ id, hidden }) => {
     dashboard.setDiscoverHidden(id, hidden);
@@ -74,7 +74,7 @@ export default function contribute(server: PluginServerContext) {
     name: briefToolName,
     title: "Save Chinese pull request introductions",
     description: "Save the generated Simplified Chinese introductions for the pull request IDs in the task.",
-    input: z.object({ briefs: z.array(z.object({ id: candidateId, text: z.string().trim().min(1).max(380) })).max(20) }),
+    input: z.object({ briefs: z.array(z.object({ id: candidateId, text: z.string().trim().min(1).max(380) })).max(briefBatchSize) }),
     async execute(input, { agent }) {
       return toolResult({ saved: briefs.finish(agent.id, input.briefs) });
     },

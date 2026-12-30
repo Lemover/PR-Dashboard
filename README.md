@@ -27,9 +27,11 @@ For GitHub diffs, line comments, and follow-up threads inside Paseo, enable a co
 ## Use the dashboard
 
 - In **Pull requests**, paste a GitHub PR URL and select **Track PR**. The board groups tracked PRs into **To review**, **Reviewed**, **Approved**, **Merged**, and **Closed**. Filter by status or search by repository, author, title, summary, label, or discovery rule. Use **Refresh shown** to reload the visible cards and detect new revisions.
-- In **Discover**, the default query is `is:pr state:open involves:<reviewer>`. Choose a different GitHub user or switch to **Author**, **Review requested**, or **Reviewed by**. Add qualifiers such as `repo:owner/repo` or `label:documentation` to narrow results. The dashboard displays up to 20 results per GitHub page. Refine broad queries to browse beyond GitHub's 1,000-result search cap.
+- In **Discover**, the default query is `is:pr state:open involves:<reviewer>`. Choose a different GitHub user or switch to **Author**, **Review requested**, or **Reviewed by**. Add qualifiers such as `repo:owner/repo` or `label:documentation` to narrow results. Each GitHub page contains up to 100 results. Use **Next GitHub page** to continue or refine the query to browse beyond GitHub's 1,000-result search cap.
 - Discover groups results into **Untracked**, **Tracked**, **Commented**, **Approved**, **Merged**, and **Closed**. Open PRs you have yet to track stay in **Untracked**, with review status visible on the card. Merged and closed PRs use their own columns when the query includes them. Select **Track** to add an individual PR, or use the eye icon to hide it locally. **Show hidden** lets you restore it.
 - In **Rules**, choose **New rule**, give it a name, and save a prompt such as `Find up to five open PRs in OWNER/REPO requesting a review from REVIEWER.` Replace `OWNER/REPO` and `REVIEWER` with your own values. Select **Run rule** to collect matches into the inbox. Use **Open run session** to inspect the search and selection.
+
+In **Discover** and **Pull requests**, use the expand button in any column header to browse its cards in a scrollable grid. Wider windows fit more cards side by side. Select another column above the grid or use **All columns** to return to the compact board.
 
 ### Review a PR
 

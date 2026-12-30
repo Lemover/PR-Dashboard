@@ -7,7 +7,9 @@ export const ruleSearchLimit = 8;
 export const ruleImportLimit = 20;
 export const ruleRunImportLimit = 100;
 export const githubSearchPageSize = 20;
+export const githubDiscoverPageSize = 100;
 export const githubSearchResultLimit = 1000;
+export const briefBatchSize = 20;
 export const prState = z.enum(["open", "draft", "closed", "merged"]);
 export const reviewDecision = z.enum(["none", "commented", "approved", "changes-requested", "dismissed"]);
 export const headSha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u);
@@ -105,10 +107,14 @@ export const boardRpc = defineRpc({ name: "board.read", input: empty, output: bo
 export const reviewerRpc = defineRpc({ name: "board.reviewer", input: z.object({ username: githubUser }), output: empty });
 export const briefsRpc = defineRpc({
   name: "briefs.request",
-  input: z.object({ pulls: z.array(briefSource).min(1).max(20), retry: z.boolean().default(false) }),
+  input: z.object({ pulls: z.array(briefSource).min(1).max(briefBatchSize), retry: z.boolean().default(false) }),
   output: empty,
 });
-export const searchRpc = defineRpc({ name: "github.search", input: searchInput, output: searchResult });
+export const searchRpc = defineRpc({
+  name: "github.search",
+  input: searchInput.extend({ page: searchInput.shape.page.max(Math.ceil(githubSearchResultLimit / githubDiscoverPageSize)) }),
+  output: searchResult,
+});
 export const discoverReviewsRpc = defineRpc({
   name: "discover.reviews",
   input: z.object({ reviewer: githubUser, pulls: z.array(discoverReviewSource).min(1).max(3) }),

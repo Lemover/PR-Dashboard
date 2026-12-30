@@ -5,19 +5,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import {
-  archiveRpc, boardRpc, briefsRpc, deleteRuleRpc, discoverVisibilityRpc, githubSearchPageSize, githubSearchResultLimit, githubUser,
+  archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverVisibilityRpc, githubDiscoverPageSize, githubSearchResultLimit, githubUser,
   openReviewRpc, refreshRpc, reviewerRpc, runRuleRpc, saveRuleRpc, searchRpc, trackRpc,
 } from "../shared/contracts";
 import type { Board, DiscoverReview, PullSummary, RuleSummary, SavedPull, SearchResult } from "../shared/contracts";
 import { Action, Empty } from "./controls";
 import { useDiscoverReviews } from "./discover-reviews";
-import { discoverColumns, PullBoard, trackedColumns } from "./pull-board";
+import { discoverColumns, ExpandedPullLane, PullBoard, trackedColumns } from "./pull-board";
 import type { Lane, ReviewEntry } from "./pull-board";
 import { PullCard } from "./pull-card";
 import { Rules } from "./rules";
 import { dashboardStyles } from "./styles";
 
 type Tab = "queue" | "discover" | "rules";
+type BoardTab = Exclude<Tab, "rules">;
 type ReviewFilter = "all" | "requested" | "unreviewed" | "reviewed" | "approved" | "changes-requested";
 type StateFilter = "all" | PullSummary["state"];
 const tabs: { id: Tab; label: string }[] = [
@@ -74,9 +75,12 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
   const [queuePages, setQueuePages] = useState<Partial<Record<Lane, number>>>({});
   const [discoverPages, setDiscoverPages] = useState<Partial<Record<Lane, number>>>({});
+  const [expandedLanes, setExpandedLanes] = useState<Record<BoardTab, Lane | null>>({ queue: null, discover: null });
+  const [expandedVisibleIds, setExpandedVisibleIds] = useState<string[]>([]);
   const [showHidden, setShowHidden] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [busy, setBusy] = useState<string>();
+  const [requestingBriefs, setRequestingBriefs] = useState(false);
   const claim = useRef(false);
   const requestedBriefs = useRef(new Set<string>());
   const readGeneration = useRef(0);
@@ -94,7 +98,8 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   }, [read]);
 
   useEffect(() => { void reload().catch(report); }, [reload, report]);
-  const hasPendingWork = Boolean(board?.rules.some((rule) => rule.run?.status === "running") || board?.briefs.some((item) => item.status === "pending"));
+  const hasPendingBriefs = Boolean(board?.briefs.some((item) => item.status === "pending"));
+  const hasPendingWork = hasPendingBriefs || Boolean(board?.rules.some((rule) => rule.run?.status === "running"));
   useEffect(() => {
     if (!hasPendingWork) return;
     const timer = setInterval(() => { void reload().catch(report); }, 3500);
@@ -145,8 +150,15 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   }
 
   function selectTab(next: Tab) {
+    if (next !== tab) setExpandedVisibleIds([]);
     setTab(next);
     if (next === "discover" && !found && searchUser.trim() && !claim.current) searchByUser();
+  }
+
+  function expandLane(view: BoardTab, lane: Lane | null) {
+    if (expandedLanes[view] === lane) return;
+    setExpandedLanes((current) => ({ ...current, [view]: lane }));
+    setExpandedVisibleIds([]);
   }
 
   async function add(value: string, source: "Manual" | "GitHub search") {
@@ -155,6 +167,7 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
       if (source === "Manual") {
         setUrl("");
         setTab("queue");
+        expandLane("queue", null);
         setArchived(saved.archivedAt !== null);
         setFilter("");
         setStateFilter("all");
@@ -182,7 +195,9 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
       && matchesReview(entry, reviewFilter) && searchText.toLowerCase().includes(keyword);
   }).sort((left, right) => right.pull.updatedAt.localeCompare(left.pull.updatedAt));
   const columns = trackedColumns(visible, queuePages);
-  const shown = columns.flatMap((column) => column.entries);
+  const queueLane = columns.find(({ id }) => id === expandedLanes.queue);
+  const expandedVisible = new Set(expandedVisibleIds);
+  const shown = queueLane ? queueLane.allEntries.filter(({ pull }) => expandedVisible.has(pull.id)) : columns.flatMap((column) => column.entries);
   const filterCount = Number(stateFilter !== "all") + Number(reviewFilter !== "all");
   const locked = busy !== undefined;
   const hiddenIds = new Set(board?.hiddenPullIds);
@@ -197,19 +212,33 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   const hiddenCount = matches.length - visibleMatches.length;
   const discovered = showHidden ? matches : visibleMatches;
   const discoverBoard = discoverColumns(discovered, discoverPages);
+  const discoverLane = discoverBoard.find(({ id }) => id === expandedLanes.discover);
+  const shownInDiscover = discoverLane ? discoverLane.allEntries.filter(({ pull }) => expandedVisible.has(pull.id))
+    : discoverBoard.flatMap((column) => column.entries);
   const checkingReviews = reviewer !== null && discovered.some(({ status }) => !status);
   const matchingCount = found?.data.total ?? 0;
-  const searchPages = Math.max(1, Math.ceil(Math.min(matchingCount, githubSearchResultLimit) / githubSearchPageSize));
-  const displayedPulls = tab === "discover" ? discovered.map((entry) => entry.pull) : tab === "queue" ? shown.map((entry) => entry.pull) : [];
+  const searchPages = Math.max(1, Math.ceil(Math.min(matchingCount, githubSearchResultLimit) / githubDiscoverPageSize));
+  const firstSearchResult = found ? (found.page - 1) * githubDiscoverPageSize + 1 : 0;
+  const displayedPulls = (tab === "discover" ? shownInDiscover : tab === "queue" ? shown : []).map((entry) => entry.pull);
   const failedBriefs = displayedPulls.filter((pull) => briefFor(pull)?.status === "failed");
 
+  const submitBriefs = useCallback(async (pulls: PullSummary[], retry: boolean) => {
+    setRequestingBriefs(true);
+    try {
+      await requestBriefs({ pulls, retry });
+    } finally {
+      await reload().catch(report);
+      setRequestingBriefs(false);
+    }
+  }, [requestBriefs, reload, report]);
+
   useEffect(() => {
-    if (!board) return;
-    const missing = displayedPulls.filter((pull) => !briefFor(pull) && !requestedBriefs.current.has(`${pull.id}:${pull.updatedAt}`));
+    if (!board || hasPendingBriefs || requestingBriefs) return;
+    const missing = displayedPulls.filter((pull) => !briefFor(pull) && !requestedBriefs.current.has(`${pull.id}:${pull.updatedAt}`)).slice(0, briefBatchSize);
     if (!missing.length) return;
     for (const pull of missing) requestedBriefs.current.add(`${pull.id}:${pull.updatedAt}`);
-    void requestBriefs({ pulls: missing }).catch(report).finally(() => { void reload().catch(report); });
-  }, [board, displayedPulls, requestBriefs, reload, report]);
+    void submitBriefs(missing, false).catch(report);
+  }, [board, displayedPulls, hasPendingBriefs, requestingBriefs, submitBriefs, report]);
 
   async function refreshVisible() {
     await action("Refreshing GitHub status…", async () => {
@@ -279,8 +308,8 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
     });
   }
 
-  return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+  const content = (
+    <>
       <View style={[styles.frame, tab !== "rules" && styles.boardFrame]}>
         <View style={styles.header}>
           <View style={styles.logo}><Icon name="GitPullRequest" size={19} color={c.accent} /></View>
@@ -323,10 +352,8 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
         {notice && <Text accessibilityLiveRegion="polite" style={styles.meta}>{notice}</Text>}
         {failedBriefs.length > 0 && <View style={styles.row}>
           <Text style={styles.meta}>{failedBriefs.length} Chinese summaries are unavailable.</Text>
-          <Action label="Retry summaries" styles={styles} disabled={locked} onPress={() => { void action("Requesting Chinese summaries…", async () => {
-            await requestBriefs({ pulls: failedBriefs, retry: true });
-            await reload();
-          }); }} />
+          <Action label="Retry summaries" styles={styles} disabled={locked || hasPendingBriefs || requestingBriefs}
+            onPress={() => { void action("Requesting Chinese summaries…", () => submitBriefs(failedBriefs.slice(0, briefBatchSize), true)); }} />
         </View>}
         {tab === "queue" && board && <>
           <View style={styles.row}>
@@ -343,10 +370,10 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
           </View>}
           {reviewer && shown.some((entry) => entry.checkedFor?.toLowerCase() !== reviewer.toLowerCase()) &&
             <Text style={styles.meta}>Refresh shown to load @{reviewer}&apos;s review status.</Text>}
-          {!archived && entries.length === 0 ? <Empty title="No tracked pull requests" styles={styles} detail="Track a link, search GitHub, or run a discovery rule.">
+          {!queueLane && (!archived && entries.length === 0 ? <Empty title="No tracked pull requests" styles={styles} detail="Track a link, search GitHub, or run a discovery rule.">
             <Action label="Discover PRs" icon="Search" styles={styles} onPress={() => selectTab("discover")} />
           </Empty> : <PullBoard columns={columns} styles={styles} theme={theme} renderCard={(entry) => card(entry, false)}
-            onPage={(lane, page) => setQueuePages((pages) => ({ ...pages, [lane]: page }))} />}
+            onExpand={(lane) => expandLane("queue", lane)} onPage={(lane, page) => setQueuePages((pages) => ({ ...pages, [lane]: page }))} />)}
         </>}
         {tab === "queue" && !board && !error && <ActivityIndicator size="small" color={c.accent} accessibilityLabel="Loading dashboard" />}
         {tab === "discover" && <>
@@ -363,24 +390,26 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
           {found && <>
             <View style={styles.row}>
               <View style={{ flex: 1, minWidth: 128 }}>
-                <Text style={styles.meta}>{matchingCount} GitHub matches · {discovered.length} on this page · Page {found.page} of {searchPages}{checkingReviews ? " · Checking reviews…" : ""}</Text>
+                <Text style={styles.meta}>{matchingCount} GitHub matches
+                  {matches.length > 0 ? ` · Results ${firstSearchResult}–${firstSearchResult + matches.length - 1}` : ""}
+                  {` · Page ${found.page} of ${searchPages}`}{checkingReviews ? " · Checking reviews…" : ""}</Text>
                 <Text style={styles.meta} selectable>{`is:pr ${found.query}`.trim()}</Text>
               </View>
               {hiddenCount > 0 && <Action label={`Show hidden (${hiddenCount})`} icon="Eye" selected={showHidden} styles={styles} disabled={locked}
                 onPress={() => { setShowHidden((show) => !show); setDiscoverPages({}); }} />}
               {(found.page > 1 || found.data.hasNext) && <>
-                <Action label="Previous GitHub page" icon="ChevronLeft" iconOnly styles={styles} disabled={found.page <= 1 || locked} onPress={() => { void loadSearch(found.query, found.page - 1); }} />
-                <Action label="Next GitHub page" icon="ChevronRight" iconOnly styles={styles} disabled={!found.data.hasNext || locked} onPress={() => { void loadSearch(found.query, found.page + 1); }} />
+                <Action label="Previous GitHub page" icon="ChevronLeft" styles={styles} disabled={found.page <= 1 || locked} onPress={() => { void loadSearch(found.query, found.page - 1); }} />
+                <Action label="Next GitHub page" icon="ChevronRight" styles={styles} disabled={!found.data.hasNext || locked} onPress={() => { void loadSearch(found.query, found.page + 1); }} />
               </>}
             </View>
             {matchingCount > githubSearchResultLimit
               ? <Text style={styles.meta}>GitHub returns up to {githubSearchResultLimit.toLocaleString()} results per search. Use repo: or created: to narrow the query.</Text>
               : found.data.incomplete && <Text style={styles.meta}>GitHub returned partial results. Try narrowing the query.</Text>}
-            {discovered.length ? <PullBoard columns={discoverBoard} styles={styles} theme={theme}
-              renderCard={(entry) => card(entry, true, entry.status)}
+            {!discoverLane && (discovered.length ? <PullBoard columns={discoverBoard} styles={styles} theme={theme}
+              renderCard={(entry) => card(entry, true, entry.status)} onExpand={(lane) => expandLane("discover", lane)}
               onPage={(lane, page) => setDiscoverPages((pages) => ({ ...pages, [lane]: page }))} />
               : <Empty title={hiddenCount ? "All pull requests on this page are hidden" : "No pull requests found"}
-                detail={hiddenCount ? "Select Show hidden or browse another GitHub page." : "Try a different repository, reviewer or search filter."} styles={styles} />}
+                detail={hiddenCount ? "Select Show hidden or browse another GitHub page." : "Try a different repository, reviewer or search filter."} styles={styles} />)}
           </>}
         </>}
         {tab === "rules" && <Rules rules={board?.rules ?? []} reviewer={reviewer} busy={locked} styles={styles} theme={theme} onSave={save}
@@ -388,6 +417,13 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
           onDelete={(id) => { void action("Deleting rule…", async () => { await deleteRule({ id }); await reload(); }); }}
           onOpen={visitAgent} />}
       </View>
-    </ScrollView>
+    </>
   );
+
+  if (tab === "queue" && board && queueLane) return <ExpandedPullLane key={`queue-${queueLane.id}`} columns={columns} column={queueLane} header={content}
+    onExpand={(lane) => expandLane("queue", lane)} onVisible={setExpandedVisibleIds} renderCard={(entry) => card(entry, false)} styles={styles} theme={theme} />;
+  if (tab === "discover" && found && discoverLane) return <ExpandedPullLane key={`discover-${discoverLane.id}`} columns={discoverBoard} column={discoverLane} header={content}
+    onExpand={(lane) => expandLane("discover", lane)} onVisible={setExpandedVisibleIds} renderCard={(entry) => card(entry, true, entry.status)} styles={styles} theme={theme} />;
+
+  return <ScrollView style={styles.screen} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">{content}</ScrollView>;
 }

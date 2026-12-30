@@ -54,6 +54,8 @@ export function dashboardStyles({ colors, fontSize }: Theme) {
     laneCount: { color: colors.foregroundMuted, fontSize: small, fontWeight: "600", fontVariant: ["tabular-nums"] },
     laneEmpty: { borderColor: colors.border, borderWidth: 1, borderStyle: "dashed", borderRadius: 6, paddingVertical: 17, alignItems: "center" },
     lanePager: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+    expandedHeader: { gap: 8, paddingTop: 12, paddingBottom: 9 },
+    expandedRow: { flexDirection: "row", gap: 8, marginBottom: 8 },
     compactCard: { backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1, borderRadius: 7, padding: 8, gap: 5 },
     compactRow: { flexDirection: "row", alignItems: "center", gap: 5 },
     compactRef: { flexDirection: "row", alignItems: "center", gap: 4 },

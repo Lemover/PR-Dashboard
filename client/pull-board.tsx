@@ -1,7 +1,7 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { FlatList, ScrollView, Text, View } from "react-native";
 
 import type { PersonalReview, PullSummary, SavedPull } from "../shared/contracts";
 import { Action } from "./controls";
@@ -25,6 +25,8 @@ export type ReviewEntry = { pull: PullSummary; review: PersonalReview | null };
 const pageSize = 4;
 const laneGap = 8;
 const minLaneWidth = 208;
+const minExpandedCardWidth = 248;
+const expandedViewability = { itemVisiblePercentThreshold: 15 };
 
 function pullLane({ pull, review }: ReviewEntry) {
   if (pull.state === "merged" || pull.state === "closed") return pull.state;
@@ -39,9 +41,11 @@ function boardColumns<T>(entries: T[], pages: LanePages, order: Lane[], classify
     const pageCount = Math.max(1, Math.ceil(total / pageSize));
     const page = Math.min(pages[id] ?? 1, pageCount);
     const first = (page - 1) * pageSize;
-    return { ...lanes[id], id, page, pageCount, first, total, entries: group.slice(first, first + pageSize) };
+    return { ...lanes[id], id, page, pageCount, first, total, allEntries: group, entries: group.slice(first, first + pageSize) };
   });
 }
+
+type Column<T> = ReturnType<typeof boardColumns<T>>[number];
 
 export function trackedColumns(entries: SavedPull[], pages: LanePages) {
   return boardColumns(entries, pages, ["pending", "reviewed", "approved", "merged", "closed"], pullLane);
@@ -57,9 +61,24 @@ export function discoverColumns<T extends ReviewEntry & { saved: SavedPull | und
   });
 }
 
-export function PullBoard<T>({ columns, onPage, renderCard, styles, theme }: {
-  columns: ReturnType<typeof boardColumns<T>>;
+function LaneHeading<T>({ column, styles, theme, children }: {
+  column: Column<T>;
+  styles: Styles;
+  theme: Theme;
+  children?: ReactNode;
+}) {
+  return <View style={styles.laneHeader}>
+    <Icon name={column.icon} size={14} color={theme.colors[column.color]} />
+    <Text accessibilityRole="header" style={styles.laneTitle}>{column.title}</Text>
+    <Text accessibilityLabel={`${column.total} pull requests`} style={styles.laneCount}>{column.total}</Text>
+    {children}
+  </View>;
+}
+
+export function PullBoard<T>({ columns, onPage, onExpand, renderCard, styles, theme }: {
+  columns: Column<T>[];
   onPage: (lane: Lane, page: number) => void;
+  onExpand: (lane: Lane) => void;
   renderCard: (entry: T) => ReactNode;
   styles: Styles;
   theme: Theme;
@@ -70,11 +89,10 @@ export function PullBoard<T>({ columns, onPage, renderCard, styles, theme }: {
     <View onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
       <ScrollView horizontal contentContainerStyle={styles.lanes} keyboardShouldPersistTaps="handled">
         {columns.map((column) => <View key={column.id} style={[styles.lane, { width: laneWidth }]}>
-          <View style={styles.laneHeader}>
-            <Icon name={column.icon} size={14} color={theme.colors[column.color]} />
-            <Text accessibilityRole="header" style={styles.laneTitle}>{column.title}</Text>
-            <Text accessibilityLabel={`${column.total} pull requests`} style={styles.laneCount}>{column.total}</Text>
-          </View>
+          <LaneHeading column={column} styles={styles} theme={theme}>
+            <View style={{ flex: 1 }} />
+            <Action label={`Expand ${column.title} column`} icon="Maximize2" iconOnly styles={styles} onPress={() => onExpand(column.id)} />
+          </LaneHeading>
           {column.entries.length ? column.entries.map(renderCard) : <View style={styles.laneEmpty}><Text style={styles.meta}>No pull requests</Text></View>}
           {column.pageCount > 1 && <View style={styles.lanePager}>
             <Action label={`Previous ${column.title} page`} icon="ChevronLeft" iconOnly styles={styles} disabled={column.page === 1}
@@ -87,4 +105,53 @@ export function PullBoard<T>({ columns, onPage, renderCard, styles, theme }: {
       </ScrollView>
     </View>
   );
+}
+
+export function ExpandedPullLane<T extends ReviewEntry>({ columns, column, header, onExpand, onVisible, renderCard, styles, theme }: {
+  columns: Column<T>[];
+  column: Column<T>;
+  header: ReactNode;
+  onExpand: (lane: Lane | null) => void;
+  onVisible: (ids: string[]) => void;
+  renderCard: (entry: T) => ReactNode;
+  styles: Styles;
+  theme: Theme;
+}) {
+  const [width, setWidth] = useState(0);
+  const perRow = Math.max(1, Math.floor((width + laneGap) / (minExpandedCardWidth + laneGap)));
+  const cardWidth = width ? Math.floor((width - laneGap * (perRow - 1)) / perRow) : "100%";
+  const rows = [];
+  for (let index = 0; index < column.total; index += perRow) {
+    rows.push(column.allEntries.slice(index, index + perRow));
+  }
+  const reportVisible = useCallback(({ viewableItems }: { viewableItems: { item: T[] }[] }) => {
+    onVisible(viewableItems.flatMap(({ item }) => item.map(({ pull }) => pull.id)));
+  }, [onVisible]);
+
+  return <FlatList
+    style={styles.screen}
+    contentContainerStyle={styles.content}
+    keyboardShouldPersistTaps="handled"
+    data={rows}
+    keyExtractor={(row) => row[0]!.pull.id}
+    onViewableItemsChanged={reportVisible}
+    viewabilityConfig={expandedViewability}
+    initialNumToRender={4}
+    windowSize={7}
+    ListHeaderComponent={<>
+      {header}
+      <View style={styles.expandedHeader} onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}>
+        <View style={styles.row}>
+          <Action label="All columns" icon="Minimize2" styles={styles} onPress={() => onExpand(null)} />
+          {columns.map(({ id, title }) => <Action key={id} label={title} selected={id === column.id} styles={styles}
+            onPress={() => onExpand(id)} />)}
+        </View>
+        <LaneHeading column={column} styles={styles} theme={theme} />
+      </View>
+    </>}
+    ListEmptyComponent={<View style={styles.laneEmpty}><Text style={styles.meta}>No pull requests</Text></View>}
+    renderItem={({ item }) => <View style={styles.expandedRow}>
+      {item.map((entry) => <View key={entry.pull.id} style={{ width: cardWidth }}>{renderCard(entry)}</View>)}
+    </View>}
+  />;
 }

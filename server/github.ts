@@ -15,9 +15,9 @@ type Backoff = { until: number; error: GitHubError };
 const backoffs = { gh: new Map<RateBucket | "all", Backoff>(), curl: new Map<RateBucket | "all", Backoff>() };
 const requests = new Map<string, Promise<unknown>>();
 
-async function throughProxy(command: string, args: string[]): Promise<string> {
+async function throughProxy(command: string, args: string[], maxBuffer: number): Promise<string> {
   const options = {
-    encoding: "utf8" as const, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    encoding: "utf8" as const, timeout: 15_000, maxBuffer,
     env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1", CLICOLOR_FORCE: "0" },
   };
   try {
@@ -104,7 +104,8 @@ async function requestVia(transport: Transport, endpoint: string): Promise<unkno
   let raw: string;
   let failure: { stdout?: string; stderr?: string } | undefined;
   try {
-    raw = await throughProxy(transport, args);
+    // A search page can include up to 100 full PR descriptions before excerpts are extracted.
+    raw = await throughProxy(transport, args, (bucket === "search" ? 16 : 4) * 1024 * 1024);
   } catch (error) {
     failure = error as typeof failure;
     raw = failure?.stdout ?? "";
@@ -220,15 +221,15 @@ export function summarizeReviews(reviews: GitHubReview[], login: string): Person
 
 export function github(request: GitHubRequest = requestGitHub) {
   return {
-    async search(query: string, page: number): Promise<SearchResult> {
+    async search(query: string, page: number, pageSize = githubSearchPageSize): Promise<SearchResult> {
       const params = new URLSearchParams({
-        q: `is:pr ${query}`.trim(), sort: "updated", order: "desc", per_page: String(githubSearchPageSize), page: String(page),
+        q: `is:pr ${query}`.trim(), sort: "updated", order: "desc", per_page: String(pageSize), page: String(page),
       });
       const result = apiSearch.parse(await request(`search/issues?${params}`));
       return {
         pulls: result.items.map((item) => summary(item, Boolean(item.pull_request.merged_at))),
         total: result.total_count,
-        hasNext: result.items.length > 0 && page * githubSearchPageSize < Math.min(githubSearchResultLimit, result.total_count),
+        hasNext: result.items.length > 0 && page * pageSize < Math.min(githubSearchResultLimit, result.total_count),
         incomplete: result.incomplete_results || result.total_count > githubSearchResultLimit,
       };
     },
