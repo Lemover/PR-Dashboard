@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 
 import type { BriefSource } from "../shared/contracts";
-import { getConfig } from "./dashboard";
 import type { Dashboard, PaseoApi } from "./dashboard";
 import { GitHubError, github } from "./github";
 import type { GitHub } from "./github";
@@ -63,7 +62,7 @@ export class Briefs {
         agentId,
         background: true,
         idempotencyKey: `pr-dashboard-briefs-${agentId}`,
-        config: await getConfig(paseo, [briefToolName]),
+        config: await this.dashboard.agentConfig(paseo, [briefToolName]),
         title: `Summarize ${evidence.length} public GitHub PRs`,
         metadata: { [briefMetadataKey]: true },
         prompt: [

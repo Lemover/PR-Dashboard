@@ -6,8 +6,9 @@ import type { AgentToolContext, PluginServerContext } from "@getpaseo/plugin/ser
 import { z } from "zod";
 
 import {
-  archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverReviewsRpc, discoverVisibilityRpc, githubDiscoverPageSize, githubUser, openReviewRpc,
-  refreshRpc, reviewerRpc, ruleImportLimit, runRuleRpc, saveRuleRpc, searchInput, searchRpc, trackRpc,
+  agentModelsRpc, archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverReviewsRpc, discoverVisibilityRpc, githubDiscoverPageSize,
+  githubUser, openReviewRpc, refreshRpc, reviewerRpc, ruleImportLimit, runRuleRpc, saveRuleRpc, searchInput, searchRpc, setAgentModelRpc,
+  setAgentThinkingRpc, setReviewedRpc, trackRpc,
 } from "./shared/contracts";
 import { Briefs, briefMetadataKey, briefToolName } from "./server/briefs";
 import { Dashboard } from "./server/dashboard";
@@ -52,6 +53,15 @@ export default function contribute(server: PluginServerContext) {
     dashboard.setReviewer(username);
     return {};
   });
+  server.handle(agentModelsRpc, (_, { paseo }) => dashboard.listAgentModels(paseo));
+  server.handle(setAgentModelRpc, async ({ modelId }, { paseo }) => {
+    await dashboard.setAgentModel(modelId, paseo);
+    return {};
+  });
+  server.handle(setAgentThinkingRpc, async ({ modelId, thinkingOptionId }, { paseo }) => {
+    await dashboard.setAgentThinking(modelId, thinkingOptionId, paseo);
+    return {};
+  });
   server.handle(searchRpc, ({ query, page }) => githubApi.search(query, page, githubDiscoverPageSize));
   server.handle(discoverReviewsRpc, ({ pulls, reviewer }) => dashboard.discoverReviews(pulls, reviewer));
   server.handle(discoverVisibilityRpc, ({ id, hidden }) => {
@@ -61,6 +71,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(trackRpc, ({ url, source }) => dashboard.track(url, source));
   server.handle(refreshRpc, ({ ids }) => dashboard.refresh(ids));
   server.handle(archiveRpc, ({ id, archived }) => dashboard.archive(id, archived));
+  server.handle(setReviewedRpc, ({ id, reviewed }) => {
+    dashboard.setReviewed(id, reviewed);
+    return {};
+  });
   server.handle(openReviewRpc, ({ id, requireLatest }, { paseo }) => dashboard.openReview(id, paseo, requireLatest));
   server.handle(saveRuleRpc, (input) => dashboard.saveRule(input));
   server.handle(deleteRuleRpc, ({ id }) => {

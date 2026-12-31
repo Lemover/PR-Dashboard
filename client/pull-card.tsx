@@ -5,14 +5,14 @@ import type { BriefSummary, PersonalReview, PullSummary, SavedPull } from "../sh
 import { Action, Badge } from "./controls";
 import type { Styles, Theme } from "./styles";
 
-const reviewText = { none: "Unreviewed", commented: "Reviewed", approved: "Approved", "changes-requested": "Changes requested", dismissed: "Review dismissed" };
+const reviewText = { none: "No GitHub review", commented: "Commented", approved: "Approved", "changes-requested": "Changes requested", dismissed: "Review dismissed" };
 
 function date(timestamp: string): string {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(timestamp));
 }
 
 export function PullCard({ pull, brief, saved, review, reviewPending, statusError, discovery, hidden, busy, styles, theme,
-  onReview, onUpdateReview, onOpenSession, onTrack, onToggleHidden, onArchive, onError }: {
+  onReview, onUpdateReview, onOpenSession, onTrack, onSetReviewed, onToggleHidden, onArchive, onError }: {
   pull: PullSummary;
   brief: BriefSummary | undefined;
   saved: SavedPull | undefined;
@@ -28,6 +28,7 @@ export function PullCard({ pull, brief, saved, review, reviewPending, statusErro
   onUpdateReview: () => void;
   onOpenSession: (agentId: string) => void;
   onTrack: () => void;
+  onSetReviewed: (reviewed: boolean) => void;
   onToggleHidden: () => void;
   onArchive: () => void;
   onError: (error: unknown) => void;
@@ -46,9 +47,9 @@ export function PullCard({ pull, brief, saved, review, reviewPending, statusErro
     : brief?.status === "failed" ? "Chinese summary unavailable" : "Preparing Chinese summary…");
   const finished = pull.state === "merged" || pull.state === "closed";
   const showVerdict = !decision || decision === "changes-requested" || decision === "dismissed" || finished
-    || (discovery && !saved && decision !== "none");
-  const verdict = discovery && decision === "commented" ? "Commented" : decision ? reviewText[decision]
-    : reviewPending ? "Checking review…" : "Review status unavailable";
+    || (!discovery && decision === "commented") || (discovery && !saved && decision !== "none");
+  const showReviewed = saved?.reviewed && (discovery || finished || decision === "approved");
+  const verdict = decision ? reviewText[decision] : reviewPending ? "Checking GitHub review…" : "GitHub review status unavailable";
   const verdictColor = decision === "approved" ? c.statusSuccess : decision === "changes-requested" ? c.statusWarning : c.foregroundMuted;
   const trackedStatus = discovery && (archived || finished)
     ? archived ? "Archived" : saved ? "Tracked" : "Untracked"
@@ -81,9 +82,10 @@ export function PullCard({ pull, brief, saved, review, reviewPending, statusErro
       {discovery || archived ? <View style={styles.compactOpen}>{introduction}</View> : <Pressable onPress={onReview} disabled={busy}
         accessibilityRole="button" accessibilityLabel={`${sessionLabel} for ${pull.title}`}
         style={({ pressed }) => [styles.compactOpen, pressed && { opacity: 0.72 }]}>{introduction}</Pressable>}
-      {(showVerdict || pull.state === "draft" || saved?.pull.reviewRequested || differentHead || trackedStatus || newRevision || hidden) && <View style={styles.compactBadges}>
+      {(showVerdict || showReviewed || pull.state === "draft" || saved?.pull.reviewRequested || differentHead || trackedStatus || newRevision || hidden) && <View style={styles.compactBadges}>
         {pull.state === "draft" && <Badge text="Draft" color={c.foregroundMuted} styles={styles} compact />}
         {showVerdict && <Badge text={verdict} color={verdictColor} styles={styles} compact />}
+        {showReviewed && <Badge text="Reviewed" color={c.accent} styles={styles} compact />}
         {saved?.pull.reviewRequested && <Badge text="Review requested" color={c.accent} styles={styles} compact />}
         {differentHead && <Badge text="Review on older commit" color={c.statusWarning} styles={styles} compact />}
         {newRevision && <Badge text="New revision" color={c.statusWarning} styles={styles} compact />}
@@ -97,14 +99,16 @@ export function PullCard({ pull, brief, saved, review, reviewPending, statusErro
         <Text numberOfLines={1} style={[styles.meta, styles.activityDate]}>{date(pull.updatedAt)}</Text>
       </View>
       {statusError && <Text numberOfLines={1} style={[styles.meta, { color: c.statusWarning }]}>{statusError}</Text>}
-      {(!archived || session) && <View style={styles.compactActions}>
+      <View style={styles.compactActions}>
         {discovery && !saved && <Action label="Track" onPress={onTrack} disabled={busy} styles={styles} />}
         {!archived && (session
           ? <Action label="Update Review" icon="RefreshCw" variant={newRevision ? "primary" : "default"} onPress={onUpdateReview} disabled={busy} styles={styles} />
           : <Action label="Start Review" variant="primary" onPress={onReview} disabled={busy} styles={styles} />)}
         {session && <Action label={`Open review session for ${reference}`} icon="ArrowUpRight" iconOnly
           onPress={() => onOpenSession(session.agentId)} disabled={busy} styles={styles} />}
-      </View>}
+        {saved && <Action label={saved.reviewed ? "Mark unreviewed" : "Mark reviewed"} icon={saved.reviewed ? "Undo2" : "Check"}
+          onPress={() => onSetReviewed(!saved.reviewed)} disabled={busy} styles={styles} />}
+      </View>
     </View>
   );
 }

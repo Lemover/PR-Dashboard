@@ -46,6 +46,7 @@ export const personalReview = z.object({
 export const savedPull = z.object({
   pull: prDetails,
   review: personalReview.nullable(),
+  reviewed: z.boolean().default(false),
   sources: z.array(z.string()),
   trackedAt: z.number(),
   checkedAt: z.number(),
@@ -91,8 +92,15 @@ export type BriefSummary = z.infer<typeof briefSummary>;
 
 const pullId = z.string().min(1).max(100);
 export const hiddenPullIds = z.array(pullId).default([]);
+const agentOptionId = z.string().min(1);
+export const agentOptionSelection = agentOptionId.nullable().default(null);
+const agentOption = z.object({ id: agentOptionId, label: z.string() });
+const agentModel = agentOption.extend({ thinkingOptions: z.array(agentOption).default([]) });
+const agentModels = z.object({ models: z.array(agentModel), defaultModel: agentModel });
+export type AgentModels = z.infer<typeof agentModels>;
 const board = z.object({
-  reviewer: githubUser.nullable(), pulls: z.array(savedPull), rules: z.array(ruleSummary), briefs: z.array(briefSummary), hiddenPullIds,
+  reviewer: githubUser.nullable(), agentModelId: agentOptionSelection, agentThinkingOptionId: agentOptionSelection,
+  pulls: z.array(savedPull), rules: z.array(ruleSummary), briefs: z.array(briefSummary), hiddenPullIds,
 });
 export type Board = z.infer<typeof board>;
 const empty = z.object({});
@@ -105,6 +113,17 @@ export type DiscoverReview = z.infer<typeof discoverReview>;
 
 export const boardRpc = defineRpc({ name: "board.read", input: empty, output: board });
 export const reviewerRpc = defineRpc({ name: "board.reviewer", input: z.object({ username: githubUser }), output: empty });
+export const agentModelsRpc = defineRpc({ name: "agent.models", input: empty, output: agentModels });
+export const setAgentModelRpc = defineRpc({
+  name: "board.agent-model",
+  input: z.object({ modelId: agentOptionId.nullable() }),
+  output: empty,
+});
+export const setAgentThinkingRpc = defineRpc({
+  name: "board.agent-thinking",
+  input: z.object({ modelId: agentOptionId, thinkingOptionId: agentOptionId.nullable() }),
+  output: empty,
+});
 export const briefsRpc = defineRpc({
   name: "briefs.request",
   input: z.object({ pulls: z.array(briefSource).min(1).max(briefBatchSize), retry: z.boolean().default(false) }),
@@ -139,6 +158,11 @@ export const archiveRpc = defineRpc({
   name: "pull.archive",
   input: z.object({ id: pullId, archived: z.boolean() }),
   output: savedPull,
+});
+export const setReviewedRpc = defineRpc({
+  name: "pull.reviewed",
+  input: z.object({ id: pullId, reviewed: z.boolean() }),
+  output: empty,
 });
 export const openReviewRpc = defineRpc({
   name: "review.open",

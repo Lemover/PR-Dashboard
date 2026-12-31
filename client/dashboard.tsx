@@ -5,10 +5,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 
 import {
-  archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverVisibilityRpc, githubDiscoverPageSize, githubSearchResultLimit, githubUser,
-  openReviewRpc, refreshRpc, reviewerRpc, runRuleRpc, saveRuleRpc, searchRpc, trackRpc,
+  agentModelsRpc, archiveRpc, boardRpc, briefBatchSize, briefsRpc, deleteRuleRpc, discoverVisibilityRpc, githubDiscoverPageSize,
+  githubSearchResultLimit, githubUser, openReviewRpc, refreshRpc, reviewerRpc, runRuleRpc, saveRuleRpc, searchRpc, setAgentModelRpc,
+  setAgentThinkingRpc, setReviewedRpc, trackRpc,
 } from "../shared/contracts";
-import type { Board, DiscoverReview, PullSummary, RuleSummary, SavedPull, SearchResult } from "../shared/contracts";
+import type { AgentModels, Board, DiscoverReview, PullSummary, RuleSummary, SavedPull, SearchResult } from "../shared/contracts";
 import { Action, Empty } from "./controls";
 import { useDiscoverReviews } from "./discover-reviews";
 import { discoverColumns, ExpandedPullLane, PullBoard, trackedColumns } from "./pull-board";
@@ -40,8 +41,8 @@ function matchesReview(entry: SavedPull, filter: ReviewFilter) {
   switch (filter) {
     case "all": return true;
     case "requested": return entry.pull.reviewRequested;
-    case "reviewed": return decision !== undefined && decision !== "none";
-    case "unreviewed": return decision === "none";
+    case "reviewed": return entry.reviewed;
+    case "unreviewed": return !entry.reviewed;
     default: return decision === filter;
   }
 }
@@ -54,7 +55,11 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   const search = useRpc(searchRpc);
   const setDiscoverHidden = useRpc(discoverVisibilityRpc);
   const track = useRpc(trackRpc);
+  const setReviewed = useRpc(setReviewedRpc);
   const updateReviewer = useRpc(reviewerRpc);
+  const readAgentModels = useRpc(agentModelsRpc);
+  const updateAgentModel = useRpc(setAgentModelRpc);
+  const updateAgentThinking = useRpc(setAgentThinkingRpc);
   const refresh = useRpc(refreshRpc);
   const archive = useRpc(archiveRpc);
   const review = useRpc(openReviewRpc);
@@ -68,6 +73,8 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   const [target, setTarget] = useState<string>();
   const [userRole, setUserRole] = useState<UserRole>("involves");
   const [reviewerDraft, setReviewerDraft] = useState<string>();
+  const [agentPicker, setAgentPicker] = useState<"model" | "thinking">();
+  const [agentModels, setAgentModels] = useState<AgentModels>();
   const [found, setFound] = useState<{ data: SearchResult; query: string; page: number }>();
   const [filter, setFilter] = useState("");
   const [archived, setArchived] = useState(false);
@@ -88,6 +95,14 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
   const [notice, setNotice] = useState("");
   const report = useCallback((error: unknown) => setError(error instanceof Error ? error.message : String(error)), []);
   const reviewer = board?.reviewer ?? null;
+  const agentModelId = board?.agentModelId ?? null;
+  const selectedAgentModel = agentModels?.models.find((model) => model.id === agentModelId);
+  const defaultAgentModelLabel = agentModels ? `Paseo default (${agentModels.defaultModel.label})` : "Paseo default";
+  const agentModelLabel = selectedAgentModel?.label ?? agentModelId ?? defaultAgentModelLabel;
+  const effectiveAgentModel = agentModelId === null ? agentModels?.defaultModel : selectedAgentModel;
+  const agentThinkingOptionId = board?.agentThinkingOptionId ?? null;
+  const selectedThinkingOption = effectiveAgentModel?.thinkingOptions.find(({ id }) => id === agentThinkingOptionId);
+  const agentThinkingLabel = selectedThinkingOption?.label ?? (agentModels ? null : agentThinkingOptionId) ?? "Automatic";
   const searchUser = target ?? reviewer ?? "";
   const discoveredReviews = useDiscoverReviews(board ? found?.data : undefined, reviewer);
 
@@ -121,6 +136,32 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
       claim.current = false;
       setBusy(undefined);
     }
+  }
+
+  function toggleAgentPicker(picker: "model" | "thinking") {
+    const next = agentPicker === picker ? undefined : picker;
+    setAgentPicker(next);
+    if (!next) return;
+    void action("Loading agent models…", async () => {
+      const [models] = await Promise.all([readAgentModels({}), reload()]);
+      setAgentModels(models);
+    });
+  }
+
+  function chooseAgentModel(modelId: string | null) {
+    void action("Saving agent model…", async () => {
+      await updateAgentModel({ modelId });
+      await reload();
+      setAgentPicker(undefined);
+    });
+  }
+
+  function chooseAgentThinking(modelId: string, thinkingOptionId: string | null) {
+    void action("Saving thinking effort…", async () => {
+      await updateAgentThinking({ modelId, thinkingOptionId });
+      await reload();
+      setAgentPicker(undefined);
+    });
   }
 
   function openAgent(agentId: string) {
@@ -285,6 +326,13 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
       onUpdateReview={() => requestReview(true)}
       onOpenSession={visitAgent}
       onTrack={() => { void add(pull.url, "GitHub search"); }}
+      onSetReviewed={(reviewed) => {
+        void action("Saving review status…", async () => {
+          await setReviewed({ id: pull.id, reviewed });
+          await reload();
+          setNotice(reviewed ? "Pull request marked reviewed." : "Pull request marked unreviewed.");
+        });
+      }}
       onToggleHidden={() => {
         void action(hidden ? "Restoring Discover result…" : "Hiding Discover result…", async () => {
           await setDiscoverHidden({ id: pull.id, hidden: !hidden });
@@ -337,7 +385,37 @@ export function DashboardScreen({ theme, host, navigation }: PluginScreenProps) 
             autoCapitalize="none" autoCorrect={false} keyboardType="url" maxLength={500} style={[styles.input, styles.growth]}
             value={url} onChangeText={setUrl} onSubmitEditing={() => { if (url.trim()) void add(url, "Manual"); }} />
           <Action label="Track PR" icon="Plus" variant="primary" styles={styles} disabled={!url.trim() || locked} onPress={() => { void add(url, "Manual"); }} />
+          <Action label={`Agent model: ${agentModelLabel}`} icon={agentPicker === "model" ? "ChevronUp" : "ChevronDown"} styles={styles}
+            disabled={locked || !board} onPress={() => toggleAgentPicker("model")} />
+          <Action label={`Thinking effort: ${agentThinkingLabel}`} icon={agentPicker === "thinking" ? "ChevronUp" : "ChevronDown"} styles={styles}
+            disabled={locked || !board} onPress={() => toggleAgentPicker("thinking")} />
         </View>
+        {agentPicker === "model" && <View style={styles.card}>
+          <Text style={styles.meta}>Model for new PR reviews, discovery runs, and summary sessions.</Text>
+          {agentModels && agentModelId !== null && !selectedAgentModel &&
+            <Text style={[styles.meta, { color: c.statusWarning }]}>The saved model is unavailable on this host.</Text>}
+          <View style={styles.row}>
+            <Action label={defaultAgentModelLabel} selected={agentModelId === null} styles={styles} disabled={locked} onPress={() => chooseAgentModel(null)} />
+            {agentModels?.models.map(({ id, label }) => <Action key={id} label={label} selected={agentModelId === id} styles={styles}
+              disabled={locked} onPress={() => chooseAgentModel(id)} />)}
+          </View>
+        </View>}
+        {agentPicker === "thinking" && agentModels && <View style={styles.card}>
+          {effectiveAgentModel ? <>
+            <Text style={styles.meta}>{effectiveAgentModel.thinkingOptions.length
+              ? "Automatic uses the model default for reviews. Discovery and summaries prefer Low when available."
+              : "Thinking effort is automatic for this model."}</Text>
+            {agentThinkingOptionId !== null && !selectedThinkingOption &&
+              <Text style={[styles.meta, { color: c.statusWarning }]}>The saved thinking effort is unavailable for this model.</Text>}
+            <View style={styles.row}>
+              <Action label="Automatic" selected={!selectedThinkingOption} styles={styles}
+                disabled={locked} onPress={() => chooseAgentThinking(effectiveAgentModel.id, null)} />
+              {effectiveAgentModel.thinkingOptions.map(({ id, label }) =>
+                <Action key={id} label={label} selected={selectedThinkingOption?.id === id} styles={styles} disabled={locked}
+                  onPress={() => chooseAgentThinking(effectiveAgentModel.id, id)} />)}
+            </View>
+          </> : <Text style={styles.meta}>Choose an available Agent model to see its thinking options.</Text>}
+        </View>}
         <View style={styles.tabs} accessibilityRole="tablist">
           {tabs.map(({ id, label }) => <Pressable key={id} accessibilityRole="tab" accessibilityState={{ selected: tab === id }} onPress={() => selectTab(id)} style={[styles.tab, tab === id && styles.activeTab]}>
             <Text style={[styles.tabText, tab === id && styles.activeTabText]}>{label}</Text>

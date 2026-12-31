@@ -11,7 +11,7 @@ const lanes = {
   pending: { title: "To review", icon: "Circle", color: "statusWarning" },
   untracked: { title: "Untracked", icon: "Circle", color: "foregroundMuted" },
   tracked: { title: "Tracked", icon: "BookmarkCheck", color: "accent" },
-  reviewed: { title: "Reviewed", icon: "MessageSquare", color: "accent" },
+  reviewed: { title: "Reviewed", icon: "Check", color: "accent" },
   commented: { title: "Commented", icon: "MessageSquare", color: "accent" },
   approved: { title: "Approved", icon: "CircleCheck", color: "statusSuccess" },
   merged: { title: "Merged", icon: "GitMerge", color: "accent" },
@@ -28,10 +28,9 @@ const minLaneWidth = 208;
 const minExpandedCardWidth = 248;
 const expandedViewability = { itemVisiblePercentThreshold: 15 };
 
-function pullLane({ pull, review }: ReviewEntry) {
+function githubLane({ pull, review }: ReviewEntry) {
   if (pull.state === "merged" || pull.state === "closed") return pull.state;
   if (review?.decision === "approved") return "approved";
-  return review && review.decision !== "none" ? "reviewed" : "pending";
 }
 
 function boardColumns<T>(entries: T[], pages: LanePages, order: Lane[], classify: (entry: T) => Lane) {
@@ -48,16 +47,16 @@ function boardColumns<T>(entries: T[], pages: LanePages, order: Lane[], classify
 type Column<T> = ReturnType<typeof boardColumns<T>>[number];
 
 export function trackedColumns(entries: SavedPull[], pages: LanePages) {
-  return boardColumns(entries, pages, ["pending", "reviewed", "approved", "merged", "closed"], pullLane);
+  return boardColumns(entries, pages, ["pending", "reviewed", "approved", "merged", "closed"],
+    (entry) => githubLane(entry) ?? (entry.reviewed ? "reviewed" : "pending"));
 }
 
 export function discoverColumns<T extends ReviewEntry & { saved: SavedPull | undefined }>(entries: T[], pages: LanePages) {
   return boardColumns(entries, pages, ["untracked", "tracked", "commented", "approved", "merged", "closed"], (entry) => {
-    const lane = pullLane(entry);
+    const lane = githubLane(entry);
     if (lane === "merged" || lane === "closed") return lane;
     if (!entry.saved) return "untracked";
-    if (lane === "pending") return "tracked";
-    return lane === "reviewed" ? "commented" : lane;
+    return lane ?? (entry.review && entry.review.decision !== "none" ? "commented" : "tracked");
   });
 }
 

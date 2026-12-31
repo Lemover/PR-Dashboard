@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
-import { briefSummary, githubUser, hiddenPullIds, ruleSummary, runSummary, savedPull } from "../shared/contracts";
+import { agentOptionSelection, briefSummary, githubUser, hiddenPullIds, ruleSummary, runSummary, savedPull } from "../shared/contracts";
 import type { Board, PersonalReview, PullDetails, RuleSummary, SavedPull } from "../shared/contracts";
 
 const runRecord = runSummary.extend({
@@ -21,8 +21,8 @@ const ruleRecord = ruleSummary.extend({
 
 const storedBrief = briefSummary.extend({ agentId: z.uuid(), startedAt: z.number() });
 const stateSchema = z.object({
-  reviewer: githubUser.nullable().default(null), pulls: z.array(savedPull), rules: z.array(ruleRecord),
-  briefs: z.array(storedBrief).default([]), hiddenPullIds,
+  reviewer: githubUser.nullable().default(null), agentModelId: agentOptionSelection, agentThinkingOptionId: agentOptionSelection,
+  pulls: z.array(savedPull), rules: z.array(ruleRecord), briefs: z.array(storedBrief).default([]), hiddenPullIds,
 });
 export type RuleRecord = z.infer<typeof ruleRecord>;
 export type RunRecord = z.infer<typeof runRecord>;
@@ -50,6 +50,7 @@ export function putPull(state: State, check: PullCheck, source?: string) {
 
   const entry: SavedPull = {
     ...check,
+    reviewed: false,
     sources: source ? [source] : [],
     trackedAt: Date.now(),
     archivedAt: null,
@@ -113,9 +114,11 @@ export class BoardStore {
   }
 
   board(): Board {
-    const { reviewer, pulls, rules, briefs, hiddenPullIds } = this.read();
+    const { reviewer, agentModelId, agentThinkingOptionId, pulls, rules, briefs, hiddenPullIds } = this.read();
     return {
       reviewer,
+      agentModelId,
+      agentThinkingOptionId,
       pulls: pulls.map((entry) => {
         const checkedForReviewer = entry.checkedFor?.toLowerCase() === reviewer?.toLowerCase();
         if (reviewer && checkedForReviewer) return entry;

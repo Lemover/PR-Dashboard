@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 import { ruleImportLimit, ruleRunImportLimit, ruleSearchLimit } from "../shared/contracts";
-import type { Board, DiscoverReview, DiscoverReviewSource, PullDetails, RuleSummary, SavedPull } from "../shared/contracts";
+import type { AgentModels, Board, DiscoverReview, DiscoverReviewSource, PullDetails, RuleSummary, SavedPull } from "../shared/contracts";
 import type { GitHub } from "./github";
 import { collectToolName, inspectToolName, maxReviewTitleLength, reviewBriefToolName, reviewMetadataKey, reviewPrompt, ruleMetadataKey, rulePrompt, searchToolName } from "./prompts";
 import { BoardStore, getPull, getRule, publicRule, putPull } from "./store";
@@ -51,24 +51,18 @@ export function approvedPluginTools(names: string[]): NonNullable<PaseoAgentConf
   return names.map((tool) => ({ kind: "mcp", server: "paseo", tool }));
 }
 
-export async function getConfig(paseo: PaseoApi, allowedTools?: string[]): Promise<PaseoAgentConfig> {
+async function codexModels(paseo: PaseoApi) {
   const { models, error } = await paseo.providers.listModels("codex");
-  const model = models?.find((item) => item.isDefault) ?? models?.[0];
-  if (!model) throw new Error(error ?? "Configure a Codex model on this Paseo host to start an agent.");
-  const config: PaseoAgentConfig = { provider: `codex/${model.id}`, modeId: "auto-review" };
-  if (!allowedTools) return {
-    ...config,
-    toolPolicy: { preapproved: approvedPluginTools(["code_review_read_pr", "code_review_publish", "code_review_update", reviewBriefToolName]) },
-  };
-  if (model.thinkingOptions?.some((option) => option.id === "low")) config.thinkingOptionId = "low";
-  return {
-    ...config,
-    toolPolicy: {
-      unmatched: "deny",
-      preapproved: approvedPluginTools(allowedTools),
-      denyMessage: "Use the PR Dashboard tools supplied for this task.",
-    },
-  };
+  const defaultModel = models?.find((model) => model.isDefault) ?? models?.[0];
+  if (!models || !defaultModel) throw new Error(error ?? "Configure a Codex model on this Paseo host to start an agent.");
+  return { models: models.filter((model) => model.isSelectable !== false), defaultModel };
+}
+
+function selectCodexModel({ models, defaultModel }: Awaited<ReturnType<typeof codexModels>>, modelId: string | null) {
+  if (modelId === null) return defaultModel;
+  const model = models.find((entry) => entry.id === modelId);
+  if (!model) throw new Error(`Codex model "${modelId}" is unavailable on this Paseo host. Choose another Agent model in PR Dashboard.`);
+  return model;
 }
 
 export class Dashboard {
@@ -79,6 +73,54 @@ export class Dashboard {
     private readonly github: GitHub,
     private readonly workspaceDirectory: () => Promise<string>,
   ) {}
+
+  async listAgentModels(paseo: PaseoApi): Promise<AgentModels> {
+    const { models, defaultModel } = await codexModels(paseo);
+    const describe = ({ id, label, thinkingOptions }: typeof defaultModel) => ({
+      id, label, thinkingOptions: thinkingOptions?.map(({ id, label }) => ({ id, label })) ?? [],
+    });
+    return { models: models.map(describe), defaultModel: describe(defaultModel) };
+  }
+
+  async setAgentModel(modelId: string | null, paseo: PaseoApi): Promise<void> {
+    if (modelId !== null) selectCodexModel(await codexModels(paseo), modelId);
+    this.store.change((state) => { state.agentModelId = modelId; });
+  }
+
+  async setAgentThinking(modelId: string, thinkingOptionId: string | null, paseo: PaseoApi): Promise<void> {
+    const catalog = await codexModels(paseo);
+    this.store.change((state) => {
+      const model = selectCodexModel(catalog, state.agentModelId);
+      if (model.id !== modelId) throw new Error("The agent model changed. Reopen Thinking effort for the current model.");
+      if (thinkingOptionId !== null && !model.thinkingOptions?.some((option) => option.id === thinkingOptionId)) {
+        throw new Error(`Thinking effort "${thinkingOptionId}" is unavailable for ${model.label}.`);
+      }
+      state.agentThinkingOptionId = thinkingOptionId;
+    });
+  }
+
+  async agentConfig(paseo: PaseoApi, allowedTools?: string[]): Promise<PaseoAgentConfig> {
+    const catalog = await codexModels(paseo);
+    const { agentModelId, agentThinkingOptionId } = this.store.read();
+    const model = selectCodexModel(catalog, agentModelId);
+    const selected = model.thinkingOptions?.find((option) => option.id === agentThinkingOptionId);
+    const backgroundDefault = allowedTools ? model.thinkingOptions?.find((option) => option.id === "low") : undefined;
+    const thinkingOptionId = selected?.id ?? backgroundDefault?.id;
+    const config: PaseoAgentConfig = { provider: `codex/${model.id}`, modeId: "auto-review" };
+    if (thinkingOptionId !== undefined) config.thinkingOptionId = thinkingOptionId;
+    if (!allowedTools) return {
+      ...config,
+      toolPolicy: { preapproved: approvedPluginTools(["code_review_read_pr", "code_review_publish", "code_review_update", reviewBriefToolName]) },
+    };
+    return {
+      ...config,
+      toolPolicy: {
+        unmatched: "deny",
+        preapproved: approvedPluginTools(allowedTools),
+        denyMessage: "Use the PR Dashboard tools supplied for this task.",
+      },
+    };
+  }
 
   workspace(paseo: PaseoApi) {
     return this.workspaceDirectory().then((directory) => paseo.workspaces.open(directory));
@@ -200,6 +242,10 @@ export class Dashboard {
     });
   }
 
+  setReviewed(id: string, reviewed: boolean): void {
+    this.store.change((state) => { getPull(state, id).reviewed = reviewed; });
+  }
+
   async openReview(id: string, paseo: PaseoApi, requireLatest = false): Promise<{ agentId: string }> {
     let pending = this.openingReviews.get(id);
     if (!pending) {
@@ -236,7 +282,7 @@ export class Dashboard {
     // A review status lookup may fail independently of the PR metadata. Only a successful
     // metadata refresh can start a review for a previously unseen head.
     if (metadataError) throw metadataError;
-    const config = await getConfig(paseo);
+    const config = await this.agentConfig(paseo);
     const workspace = await this.openReviewWorkspace(placement, paseo);
     const brief = this.store.read().briefs.find((item) => item.id === id && item.updatedAt === pull.updatedAt);
     const title = reviewTitle(pull, brief?.text);
@@ -324,7 +370,7 @@ export class Dashboard {
       const agent = {
         agentId,
         idempotencyKey: `pr-dashboard-rule-${agentId}`,
-        config: await getConfig(paseo, [searchToolName, inspectToolName, collectToolName]),
+        config: await this.agentConfig(paseo, [searchToolName, inspectToolName, collectToolName]),
         title: `Discover PRs · ${rule.name}`,
         metadata: { [ruleMetadataKey]: id },
         prompt: rulePrompt(rule, new Date().toLocaleDateString("sv-SE"), this.store.read().reviewer),
