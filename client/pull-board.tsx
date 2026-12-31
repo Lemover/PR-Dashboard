@@ -15,7 +15,6 @@ const lanes = {
   commented: { title: "Commented", icon: "MessageSquare", color: "accent" },
   approved: { title: "Approved", icon: "CircleCheck", color: "statusSuccess" },
   merged: { title: "Merged", icon: "GitMerge", color: "accent" },
-  closed: { title: "Closed", icon: "GitPullRequestClosed", color: "foregroundMuted" },
 } as const;
 export type Lane = keyof typeof lanes;
 type LanePages = Partial<Record<Lane, number>>;
@@ -29,7 +28,7 @@ const minExpandedCardWidth = 248;
 const expandedViewability = { itemVisiblePercentThreshold: 15 };
 
 function githubLane({ pull, review }: ReviewEntry) {
-  if (pull.state === "merged" || pull.state === "closed") return pull.state;
+  if (pull.state === "merged" || pull.state === "closed") return "merged";
   if (review?.decision === "approved") return "approved";
 }
 
@@ -47,14 +46,14 @@ function boardColumns<T>(entries: T[], pages: LanePages, order: Lane[], classify
 type Column<T> = ReturnType<typeof boardColumns<T>>[number];
 
 export function trackedColumns(entries: SavedPull[], pages: LanePages) {
-  return boardColumns(entries, pages, ["pending", "reviewed", "approved", "merged", "closed"],
+  return boardColumns(entries, pages, ["pending", "reviewed", "approved", "merged"],
     (entry) => githubLane(entry) ?? (entry.reviewed ? "reviewed" : "pending"));
 }
 
 export function discoverColumns<T extends ReviewEntry & { saved: SavedPull | undefined }>(entries: T[], pages: LanePages) {
-  return boardColumns(entries, pages, ["untracked", "tracked", "commented", "approved", "merged", "closed"], (entry) => {
+  return boardColumns(entries, pages, ["untracked", "tracked", "commented", "approved", "merged"], (entry) => {
     const lane = githubLane(entry);
-    if (lane === "merged" || lane === "closed") return lane;
+    if (lane === "merged") return lane;
     if (!entry.saved) return "untracked";
     return lane ?? (entry.review && entry.review.decision !== "none" ? "commented" : "tracked");
   });
